@@ -274,9 +274,14 @@ func (c *Client) injectConversationHeaders(req *http.Request, meta ChatMeta) {
 		convReqID = session.NewMessageID()
 	}
 	messageID := session.NewMessageID()
-	if meta.ConversationID != "" {
-		req.Header.Set("X-Conversation-ID", meta.ConversationID)
+	// 恒发：客户端没给 conversation_id 时用轮次 ID 兜底。缺这个头时
+	// 国际站回 400 code 11-128 "request illegal"（渠道校验失败），
+	// 服务端会误判为账号封禁并 Pool.Disable。
+	convID := meta.ConversationID
+	if convID == "" {
+		convID = convReqID
 	}
+	req.Header.Set("X-Conversation-ID", convID)
 	req.Header.Set("X-Conversation-Request-ID", convReqID)
 	req.Header.Set("X-Conversation-Message-ID", messageID)
 	req.Header.Set("X-Request-ID", messageID)
