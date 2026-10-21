@@ -54,6 +54,33 @@ func TestChatHeadersPreservesConversationID(t *testing.T) {
 	}
 }
 
+// TestChatHeadersConversationIDFollowsRequestID 同一轮的多次出站（重试 / 换号 /
+// 工具调用）共享同一个 X-Conversation-ID，跨轮才变化——贴近官方客户端
+// 「一次对话一个会话 ID」的语义，而不是每次出站都换一个新 ID。
+func TestChatHeadersConversationIDFollowsRequestID(t *testing.T) {
+	c := &Client{}
+	const roundA = "0123456789abcdef0123456789abcdef"
+	const roundB = "fedcba9876543210fedcba9876543210"
+
+	req1, _ := http.NewRequest(http.MethodPost, "https://example.com/v2/chat/completions", nil)
+	c.ChatHeaders(req1, testAuth(), "", ChatMeta{ConversationRequestID: roundA})
+	req2, _ := http.NewRequest(http.MethodPost, "https://example.com/v2/chat/completions", nil)
+	c.ChatHeaders(req2, testAuth(), "", ChatMeta{ConversationRequestID: roundA})
+
+	if got := req1.Header.Get("X-Conversation-ID"); got != roundA {
+		t.Errorf("X-Conversation-ID = %q, want round-level %q", got, roundA)
+	}
+	if req1.Header.Get("X-Conversation-ID") != req2.Header.Get("X-Conversation-ID") {
+		t.Error("同一轮内的多次出站必须共享 X-Conversation-ID")
+	}
+
+	req3, _ := http.NewRequest(http.MethodPost, "https://example.com/v2/chat/completions", nil)
+	c.ChatHeaders(req3, testAuth(), "", ChatMeta{ConversationRequestID: roundB})
+	if req1.Header.Get("X-Conversation-ID") == req3.Header.Get("X-Conversation-ID") {
+		t.Error("不同轮次不能共用 X-Conversation-ID")
+	}
+}
+
 // testAuth 返回最小的 CN 账号（ChatHeaders 会读 UID/凭证，nil 会解引用）。
 func testAuth() *auth.Auth {
 	return &auth.Auth{UID: "u1", AccessToken: "at"}
