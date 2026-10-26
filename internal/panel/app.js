@@ -264,6 +264,9 @@ function rateLimitMeta(row, now) {
     };
   }
   const title = [model, resetAt ? '上游重置：' + fmtLocalDateTime(resetAt) : '上游重置：时间未知'];
+  // 严格模式下对未声明变量赋值会抛 ReferenceError（不是隐式创建全局变量），
+  // 这里必须显式声明：否则 rateLimitMeta 抛错 → renderAccounts 中断 → 账号池整表空白。
+  let detail;
   if (until && resetAt && until < resetAt) {
     // 双时钟（issue #171 问题二）：黄框出现/消失由 until 决定（网关为防超长
     // 限流拖死全池，把重试封顶在 now+softRateMax），主文字却按 resetAt 显示，
