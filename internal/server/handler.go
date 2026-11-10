@@ -751,6 +751,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 降级裁决：append 在降级期退化为 replace（Rewrite(Degraded)）——append 带
 	// 指纹原文重试是确定性再撞墙，replace 是一次性最小抢救（issue #129 设计 §4）。
 	degradedApplied := false
+	systemMoved := false
+	sysKey := ""
+	if h.cfg.PromptMode == "passthrough" || h.cfg.PromptMode == "append" {
+		sysKey = prompt.SystemKey(body)
+	}
 	if h.cfg.PromptMode == "custom" && h.cfg.PromptText != "" {
 		body = prompt.Rewrite(body, h.cfg.PromptText)
 	} else if h.cfg.PromptMode == "append" && h.cfg.PromptText != "" && !h.degrade.Active() {
@@ -758,6 +763,14 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	} else if (h.cfg.PromptMode == "passthrough" || h.cfg.PromptMode == "append") && h.degrade.Active() {
 		body = prompt.Rewrite(body, prompt.Degraded)
 		degradedApplied = true
+	}
+	if (h.cfg.PromptMode == "passthrough" || h.cfg.PromptMode == "append") && !degradedApplied {
+		if prompt.HasDshSystem(body) || (sysKey != "" && prompt.IsSystemRefused(sysKey)) {
+			if moved, ok := prompt.SystemAsUser(body); ok {
+				body = moved
+				systemMoved = true
+			}
+		}
 	}
 
 	// outbound model 名重写为 bareModel（D6）：realm 前缀是网关侧路由协议，
@@ -951,14 +964,33 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 降级重试同样退化为 replace——原文在场只会确定性再撞 400）。
 			// 第二次仍被拦（用户内容本身触发审核）→ 回内容防火墙错误（见下分支）。
 			// 内容问题非账号问题：applyErrorPolicy 不罚账号（见 ErrContentBlocked 分支）。
-			if kind == upstream.ErrContentBlocked && (h.cfg.PromptMode == "passthrough" || h.cfg.PromptMode == "append") && !degradedApplied {
-				h.degrade.Trigger()
-				body = prompt.Rewrite(body, prompt.Degraded)
-				degradedApplied = true
-				delete(tried, acct.UID) // 单账号池也能拿到重试机会（降级重试占一次名额）
-				releaseHeld()
-				log.Printf("content-blocked (likely fingerprint false positive) -> degraded prompt retry")
-				continue
+			if kind == upstream.ErrContentBlocked && (h.cfg.PromptMode == "passthrough" || h.cfg.PromptMode == "append") {
+				// 第一层（仅针对 unapproved channel / illegal api invocation 渠道指纹拦截）：
+				// 把 system 移到 user 消息（WorkBuddy 渠道校验不读 user），Steward 原文保留；
+				// 而对 blocked by security policy 维持原有 Degraded 降级语义。
+				lowerResp := strings.ToLower(string(respBody))
+				isUnapprovedChannel := strings.Contains(lowerResp, "unapproved channel") ||
+					strings.Contains(lowerResp, "illegal api invocation")
+				if isUnapprovedChannel && !systemMoved {
+					if moved, ok := prompt.SystemAsUser(body); ok {
+						body = moved
+						systemMoved = true
+						delete(tried, acct.UID) // 单账号池也能拿到重试机会
+						releaseHeld()
+						log.Printf("content-blocked (likely fingerprint false positive) -> system prompt moved to user message, retry")
+						continue
+					}
+				}
+				// 第二层：仍被拒，才换 Degraded 中性提示词。
+				if !degradedApplied {
+					h.degrade.Trigger()
+					body = prompt.Rewrite(body, prompt.Degraded)
+					degradedApplied = true
+					delete(tried, acct.UID) // 单账号池也能拿到重试机会（降级重试占一次名额）
+					releaseHeld()
+					log.Printf("content-blocked (likely fingerprint false positive) -> degraded prompt retry")
+					continue
+				}
 			}
 			if kind == upstream.ErrContentBlocked {
 				// 内容命中网关内容防火墙：立即回客户端，**不轮转**——换任何账号都会撞同一
@@ -1060,6 +1092,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				break // ctx 取消：终止轮转（分类错误换号退避）
 			}
 			continue
+		}
+		if systemMoved && !degradedApplied && sysKey != "" {
+			prompt.MarkSystemRefused(sysKey)
 		}
 		// 成功判定与粘性绑定一律**延后到这一跳真正成功之后**（见下方流式/非流式分支）：
 		// 上游「200 已开流 + 一帧 error」是真实形态（6004 限流、内容拦截、审核），

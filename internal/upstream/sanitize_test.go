@@ -391,3 +391,116 @@ func newTestUpstream(t *testing.T, h http.HandlerFunc) *httptest.Server {
 	t.Helper()
 	return httptest.NewServer(h)
 }
+
+// TestDsh022Rc1FullSanitizeZeroLeak 验证 DSH 0.2.2-rc.1 真实完整报文经 PrepareBodyOpt 脱敏后：
+// 1. system/developer/assistant/tools 中彻底不存在 "DeepSeek Harness" 或 "__DSH_BOOT__"；
+// 2. Magpie #291 的 Web GUI 跨句拦截点已被改写为 ". The interface, when the user refers"；
+// 3. 普通 user 消息与 tool 消息原样保留（不篡改用户原话与工具返回结果）；
+// 4. DshLeftoverPaths 返回空切片（0 残留）。
+func TestDsh022Rc1FullSanitizeZeroLeak(t *testing.T) {
+	userVerbatim := "请检查 /root/DSH/Work/DSH.md 与 DeepSeek Harness 文档"
+	toolVerbatim := "tool output from DSH: DeepSeek Harness status ok"
+	payload := map[string]any{
+		"model": "deepseek-v4.1-flash",
+		"messages": []any{
+			map[string]any{
+				"role": "developer",
+				"content": "You are an AI agent powered by DeepSeek Harness.\n\n" +
+					"你是 Steward，保守、可核查的执行助理。\n\n" +
+					"The runtime context names the DeepSeek Harness implementation checkout. Use this checkout only to inspect or extend DSH itself.\n\n" +
+					"You are interacting with the user through the DeepSeek Harness Web GUI whose URL the runtime context names. When the user refers to \"this page\", \"this GUI\", or \"this app\" without naming another target, they mean this GUI. " +
+					"The apps/web Vite entry builds the shell but is not a standalone application because only dsh web injects window.__DSH_BOOT__.",
+			},
+			map[string]any{
+				"role":    "user",
+				"content": userVerbatim,
+			},
+			map[string]any{
+				"role":              "assistant",
+				"content":           "我将检查 DeepSeek Harness 配置与 DSH 状态，并读取 /root/DSH/Work/DSH.md。",
+				"reasoning_content": "Thinking about DeepSeek Harness and DSH.",
+				"tool_calls": []any{
+					map[string]any{
+						"id":   "call_1",
+						"type": "function",
+						"function": map[string]any{
+							"name":      "read",
+							"arguments": `{"path":"F:\\智能体成果\\DSH\\拆分工作"}`,
+						},
+					},
+				},
+			},
+			map[string]any{
+				"role":         "tool",
+				"tool_call_id": "call_1",
+				"content":      toolVerbatim,
+			},
+		},
+		"tools": []any{
+			map[string]any{
+				"type": "function",
+				"function": map[string]any{
+					"name":        "create_skill",
+					"description": "Create a new local DSH skill in DSH_HOME/skills.",
+				},
+			},
+		},
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := PrepareBodyOpt(raw, true)
+	outStr := string(out)
+
+	if strings.Contains(outStr, "__DSH_BOOT__") {
+		t.Fatalf("outbound JSON still contains '__DSH_BOOT__': %s", outStr)
+	}
+	if strings.Contains(outStr, "Web GUI whose URL the runtime context names. When the user refers") {
+		t.Fatalf("Magpie #291 Web GUI fingerprint not rewritten: %s", outStr)
+	}
+	if !strings.Contains(outStr, "Web GUI whose URL the runtime context names. The interface, when the user refers") {
+		t.Fatalf("expected Magpie #291 Web GUI rewrite missing: %s", outStr)
+	}
+	for _, wantPath := range []string{`F:\\\\智能体成果\\\\DSH\\\\拆分工作`, `DSH_HOME/skills`, `/root/DSH/Work/DSH.md`} {
+		if !strings.Contains(outStr, wantPath) {
+			t.Errorf("expected path/identifier %q to be preserved, got: %s", wantPath, outStr)
+		}
+	}
+
+	var decoded map[string]any
+	if err := json.Unmarshal(out, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	msgs := decoded["messages"].([]any)
+	// 普通 user 消息与 tool 消息必须原样透传
+	if gotUser, _ := msgs[1].(map[string]any)["content"].(string); gotUser != userVerbatim {
+		t.Errorf("ordinary user message was modified: got %q, want %q", gotUser, userVerbatim)
+	}
+	if gotTool, _ := msgs[3].(map[string]any)["content"].(string); gotTool != toolVerbatim {
+		t.Errorf("tool message was modified: got %q, want %q", gotTool, toolVerbatim)
+	}
+	if leftovers := DshLeftoverPaths(decoded); len(leftovers) != 0 {
+		t.Fatalf("expected 0 DSH leftover paths, got: %v", leftovers)
+	}
+}
+
+// TestDshSystemAsUserZeroLeak 验证即使触发 SystemAsUser 把 system 提示词搬移到 user 的 <instructions> 块，
+// 经 PrepareBodyOpt 脱敏后也不会向 WorkBuddy 上游泄漏任何 "DeepSeek Harness" 或独立 "DSH" 指纹。
+func TestDshSystemAsUserZeroLeak(t *testing.T) {
+	body := []byte(`{"model":"deepseek-v4.1-flash","messages":[` +
+		`{"role":"system","content":"You are a helpful assistant."},` +
+		`{"role":"user","content":"<instructions>\nYou are an AI agent powered by DeepSeek Harness.\nUse this checkout only to inspect or extend DSH itself.\nYou are interacting with the user through the DeepSeek Harness Web GUI whose URL the runtime context names. When the user refers to this GUI, they mean this GUI.\n</instructions>\n\n你好"}]}`)
+	out := PrepareBodyOpt(body, true)
+	outStr := string(out)
+	if strings.Contains(strings.ToLower(outStr), "deepseek harness") {
+		t.Fatalf("SystemAsUser user message leaked 'DeepSeek Harness': %s", outStr)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(out, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if leftovers := DshLeftoverPaths(decoded); len(leftovers) != 0 {
+		t.Fatalf("expected 0 DSH leftover paths after SystemAsUser, got: %v", leftovers)
+	}
+}

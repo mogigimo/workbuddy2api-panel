@@ -82,8 +82,11 @@ func PrepareBodyOptWithEffortsAndDefault(src []byte, sanitize bool, efforts map[
 	backfillReasoningContent(obj)
 	if sanitize {
 		if msgs, ok := obj["messages"].([]any); ok {
+			sanitizeDshMessages(msgs)
 			sanitizeMessages(msgs)
 		}
+		sanitizeDshTools(obj)
+		sanitizeDshTopLevel(obj)
 	}
 	out, err := json.Marshal(obj)
 	if err != nil {

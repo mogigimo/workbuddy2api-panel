@@ -8,10 +8,14 @@
 package prompt
 
 import (
+	"crypto/sha256"
 	_ "embed"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
+	"sync"
 )
 
 //go:embed defaultprompt.md
@@ -150,4 +154,305 @@ func Append(body []byte, systemPrompt string) []byte {
 		return body
 	}
 	return out
+}
+
+// DefaultSystem 是 system 搬家且无前置用户预设时留在 system 槽位的中性句：WorkBuddy 要求
+// 第一条消息必须是 system（否则 11-128 first message is not system prompt）。
+const DefaultSystem = "You are a helpful assistant."
+
+// findBrandIndex 在文本 s 中查找第一个品牌名出现的位置 cut：
+// 1. 大小写不敏感匹配 "DeepSeek Harness"
+// 2. 大小写敏感匹配大写 "DSH"
+// 取两者中更早出现的位置；若均未出现则返回 -1。
+func findBrandIndex(s string) int {
+	brandFull := strings.Join([]string{"deepseek", "harness"}, " ")
+	iFull := strings.Index(strings.ToLower(s), brandFull)
+	iShort := strings.Index(s, "DSH")
+	switch {
+	case iFull >= 0 && iShort >= 0:
+		if iFull < iShort {
+			return iFull
+		}
+		return iShort
+	case iFull >= 0:
+		return iFull
+	case iShort >= 0:
+		return iShort
+	default:
+		return -1
+	}
+}
+
+// adjustBrandCutToLineHead 当 cut 落在固定身份句（如 "You are an AI agent powered by DeepSeek Harness."）
+// 内部时，将切分点回退到该句行首，确保整句身份句完整归入 <instructions> 块。
+func adjustBrandCutToLineHead(s string, cut int) int {
+	lineStart := strings.LastIndex(s[:cut], "\n") + 1
+	linePrefix := strings.TrimSpace(s[lineStart:cut])
+	lowerPrefix := strings.ToLower(linePrefix)
+	if strings.HasPrefix(lowerPrefix, "you are an ai agent") ||
+		strings.HasPrefix(lowerPrefix, "the runtime context names") ||
+		strings.HasPrefix(lowerPrefix, "you are interacting with the user") {
+		return lineStart
+	}
+	return cut
+}
+
+// splitSystemByBrand 按第一个品牌名位置把 system 文本拆分为：
+//   - sysKeep：留在 system 槽位的用户预设段（如 Steward 段，不含品牌名）
+//   - instructionsBody：移入第一条 user 消息 <instructions> 块的内置段（身份句、runtime context、skills、工具说明）
+//
+// 若 system 中不含任何品牌名，返回 ("", "", false) 表示原样保留不搬家。
+// 同时兼容 DSH 运行时将固定身份句（order -1000）置于 persona prefix（order 0）之前的真实拼接顺序：
+// 若首段单行即包含品牌名的身份句，先将该身份句剥离并归入内置段开头，再在后续文本中切出用户预设段与内置段。
+func splitSystemByBrand(joined string) (sysKeep string, instructionsBody string, ok bool) {
+	firstCut := findBrandIndex(joined)
+	if firstCut < 0 {
+		return "", "", false
+	}
+
+	// 情况 A：DSH 运行时把单行身份句（如 "You are an AI agent powered by DeepSeek Harness."）
+	// 放在最开头（order -1000），紧随 "\n\n" 之后才是 cordis.patch.yml 的 prefix（如 "你是 Steward..."）。
+	if nn := strings.Index(joined, "\n\n"); nn > 0 && !strings.Contains(joined[:nn], "\n") && findBrandIndex(joined[:nn]) >= 0 {
+		opener := joined[:nn]
+		rest := strings.TrimLeft(joined[nn+2:], "\r\n")
+		if rest == "" {
+			return DefaultSystem, opener, true
+		}
+		brandCut := findBrandIndex(rest)
+		if brandCut < 0 {
+			// 后续文本无品牌名：全部作为用户预设留在 system，首行身份句移入 <instructions>。
+			return strings.TrimSpace(rest), opener, true
+		}
+		cut := adjustBrandCutToLineHead(rest, brandCut)
+		// cordis.patch.yml 的 prefix: | 末尾自带 "\n"，DSH 拼接内置段时再加 "\n\n"，
+		// 因此在用户预设未写入品牌名时，rest[:brandCut] 内的最后一个 "\n\n\n" 即为用户预设与内置工具说明的自然分界；
+		// 若用户在预设内主动写了品牌名，brandCut 会早于 "\n\n\n"，此时按 brandCut 提前切分。
+		if sep := strings.LastIndex(rest[:cut], "\n\n\n"); sep > 0 {
+			cut = sep
+		}
+		stewardPart := strings.TrimSpace(rest[:cut])
+		builtinPart := strings.TrimLeft(rest[cut:], "\r\n")
+		if stewardPart == "" {
+			return DefaultSystem, joined, true
+		}
+		if builtinPart == "" {
+			return stewardPart, opener, true
+		}
+		return stewardPart, opener + "\n\n" + builtinPart, true
+	}
+
+	// 情况 B：用户预设直接位于 system 开头，首个品牌名出现在预设之后（或预设内部）。
+	cut := adjustBrandCutToLineHead(joined, firstCut)
+	if sep := strings.LastIndex(joined[:cut], "\n\n\n"); sep > 0 {
+		cut = sep
+	}
+	stewardPart := strings.TrimSpace(joined[:cut])
+	builtinPart := strings.TrimLeft(joined[cut:], "\r\n")
+	if stewardPart == "" {
+		stewardPart = DefaultSystem
+	}
+	return stewardPart, builtinPart, true
+}
+
+// SystemAsUser 按第一个品牌名（"DeepSeek Harness" 大小写不敏感 / 大写 "DSH"）位置拆分 system/developer 提示词：
+//   - cut 之前的部分（用户预设 Steward 段）留在 system 槽位；
+//   - cut 及之后的部分（内置段：身份句、runtime context、skills 列表、工具说明）包进 <instructions> 块，
+//     放到第一条 user 消息前面；
+//   - 若 system 里找不到任何品牌名，则原样返回（不搬家）。
+func SystemAsUser(body []byte) ([]byte, bool) {
+	var obj map[string]any
+	if err := json.Unmarshal(body, &obj); err != nil {
+		return body, false
+	}
+	msgs, ok := obj["messages"].([]any)
+	if !ok {
+		return body, false
+	}
+	var texts []string
+	kept := make([]any, 0, len(msgs))
+	for _, m := range msgs {
+		mm, ok := m.(map[string]any)
+		if !ok {
+			kept = append(kept, m)
+			continue
+		}
+		role, _ := mm["role"].(string)
+		if role == "system" || role == "developer" {
+			if t := contentText(mm["content"]); t != "" {
+				texts = append(texts, t)
+			}
+			continue
+		}
+		kept = append(kept, m)
+	}
+	if len(texts) == 0 {
+		return body, false
+	}
+	joined := strings.Join(texts, "\n\n")
+	if strings.TrimSpace(joined) == DefaultSystem {
+		return body, false
+	}
+	sysKeep, instructionsBody, ok := splitSystemByBrand(joined)
+	if !ok {
+		return body, false
+	}
+	instructions := "<instructions>\n" + instructionsBody + "\n</instructions>"
+	inserted := false
+	for _, m := range kept {
+		mm, ok := m.(map[string]any)
+		if !ok {
+			continue
+		}
+		if role, _ := mm["role"].(string); role != "user" {
+			continue
+		}
+		switch c := mm["content"].(type) {
+		case string:
+			mm["content"] = instructions + "\n\n" + c
+		case []any:
+			mm["content"] = append([]any{map[string]any{"type": "text", "text": instructions}}, c...)
+		default:
+			mm["content"] = instructions
+		}
+		inserted = true
+		break
+	}
+	if !inserted {
+		kept = append([]any{map[string]any{"role": "user", "content": instructions}}, kept...)
+	}
+	obj["messages"] = append([]any{map[string]any{"role": "system", "content": sysKeep}}, kept...)
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return body, false
+	}
+	return out, true
+}
+
+// contentText 提取字符串或多模态数组里的文本。
+func contentText(v any) string {
+	switch c := v.(type) {
+	case string:
+		return c
+	case []any:
+		var b strings.Builder
+		for _, p := range c {
+			m, ok := p.(map[string]any)
+			if !ok {
+				continue
+			}
+			if t, ok := m["text"].(string); ok {
+				b.WriteString(t)
+			}
+		}
+		return b.String()
+	}
+	return ""
+}
+
+// refusedSystems 进程内缓存曾被上游 11-128 拒绝、并通过 SystemAsUser 重试成功的 system 提示词哈希。
+// 对齐 Magpie refusedSystems 机制：一旦某个未知新版本 system 提示词在 SystemAsUser 后通过，
+// 后续同会话/新会话携带相同 system 提示词时直接在首包前前置搬移，避免每轮请求先撞一次 400 风控。
+var refusedSystems = struct {
+	sync.RWMutex
+	keys map[string]struct{}
+}{
+	keys: make(map[string]struct{}),
+}
+
+const maxRefusedSystems = 256
+
+// HasDshSystem 检测请求体的 system/developer 消息是否包含 DeepSeek Harness 系统提示词特征。
+// 命中时调用方可在首包出站前直接执行 SystemAsUser（配合出站脱敏），
+// 从而在保留完整 Steward/DSH 指令的前提下，100% 避免首包撞击上游 11-128 渠道校验。
+func HasDshSystem(body []byte) bool {
+	var obj map[string]any
+	if err := json.Unmarshal(body, &obj); err != nil {
+		return false
+	}
+	msgs, ok := obj["messages"].([]any)
+	if !ok {
+		return false
+	}
+	for _, m := range msgs {
+		mm, ok := m.(map[string]any)
+		if !ok {
+			continue
+		}
+		role, _ := mm["role"].(string)
+		if role != "system" && role != "developer" {
+			continue
+		}
+		t := contentText(mm["content"])
+		lower := strings.ToLower(t)
+		if findBrandIndex(t) >= 0 ||
+			strings.Contains(lower, "dsh_browser_") ||
+			strings.Contains(t, "__DSH_BOOT__") {
+			return true
+		}
+	}
+	return false
+}
+
+// SystemKey 计算请求体中 system/developer 提示词的稳定 SHA-256 摘要；无有效提示词时返回空串。
+func SystemKey(body []byte) string {
+	var obj map[string]any
+	if err := json.Unmarshal(body, &obj); err != nil {
+		return ""
+	}
+	msgs, ok := obj["messages"].([]any)
+	if !ok {
+		return ""
+	}
+	var texts []string
+	for _, m := range msgs {
+		mm, ok := m.(map[string]any)
+		if !ok {
+			continue
+		}
+		role, _ := mm["role"].(string)
+		if role == "system" || role == "developer" {
+			if t := contentText(mm["content"]); t != "" {
+				texts = append(texts, t)
+			}
+		}
+	}
+	if len(texts) == 0 {
+		return ""
+	}
+	joined := strings.TrimSpace(strings.Join(texts, "\n\n"))
+	if joined == "" || joined == DefaultSystem {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(joined))
+	return hex.EncodeToString(sum[:])
+}
+
+// IsSystemRefused 查询指定 system 提示词哈希是否已登记在拒绝缓存中。
+func IsSystemRefused(key string) bool {
+	if key == "" {
+		return false
+	}
+	refusedSystems.RLock()
+	_, ok := refusedSystems.keys[key]
+	refusedSystems.RUnlock()
+	return ok
+}
+
+// MarkSystemRefused 将通过 SystemAsUser 验证成功的 system 提示词哈希登记到拒绝缓存。
+func MarkSystemRefused(key string) {
+	if key == "" {
+		return
+	}
+	refusedSystems.Lock()
+	defer refusedSystems.Unlock()
+	if _, exists := refusedSystems.keys[key]; exists {
+		return
+	}
+	if len(refusedSystems.keys) >= maxRefusedSystems {
+		for k := range refusedSystems.keys {
+			delete(refusedSystems.keys, k)
+			break
+		}
+	}
+	refusedSystems.keys[key] = struct{}{}
 }
