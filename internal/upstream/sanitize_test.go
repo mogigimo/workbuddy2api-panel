@@ -473,9 +473,15 @@ func TestDsh022Rc1FullSanitizeZeroLeak(t *testing.T) {
 		t.Fatal(err)
 	}
 	msgs := decoded["messages"].([]any)
-	// 普通 user 消息与 tool 消息必须原样透传
+	// 普通 user 消息、tool 消息以及 assistant 正常提到的品牌名必须原样保留
 	if gotUser, _ := msgs[1].(map[string]any)["content"].(string); gotUser != userVerbatim {
 		t.Errorf("ordinary user message was modified: got %q, want %q", gotUser, userVerbatim)
+	}
+	if gotAssistant, _ := msgs[2].(map[string]any)["content"].(string); !strings.Contains(gotAssistant, "DeepSeek Harness") || !strings.Contains(gotAssistant, "DSH") {
+		t.Errorf("assistant normal brand mention was modified: got %q", gotAssistant)
+	}
+	if gotReasoning, _ := msgs[2].(map[string]any)["reasoning_content"].(string); !strings.Contains(gotReasoning, "DeepSeek Harness") || !strings.Contains(gotReasoning, "DSH") {
+		t.Errorf("assistant reasoning_content brand mention was modified: got %q", gotReasoning)
 	}
 	if gotTool, _ := msgs[3].(map[string]any)["content"].(string); gotTool != toolVerbatim {
 		t.Errorf("tool message was modified: got %q, want %q", gotTool, toolVerbatim)

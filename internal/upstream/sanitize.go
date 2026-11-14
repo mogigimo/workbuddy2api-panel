@@ -389,10 +389,24 @@ func sanitizeDshUserText(text string) string {
 	return sanitizeDshText(text)
 }
 
-// sanitizeDshSaid 改写 assistant 说的文本：同步清理固定模板行、品牌名与散文中的独立 DSH 缩写，
-// 同时保护路径（如 /root/DSH/... 或 F:\DSH NEXT\...）与环境变量（DSH_HOME）。
+// sanitizeDshSaid 改写 assistant 说的文本（含正文、reasoning_content 与 tool_calls）：
+// 对齐 Magpie dshHidden(text, said=true)，仅改写 DSH 固定模板行（防止模型逐字复读系统提示词指纹），
+// 保留模型自己在思考和回答中正常使用的 "DeepSeek Harness" 与 "DSH" 原词，不替换成 "the agent harness"。
 func sanitizeDshSaid(text string) string {
-	return sanitizeDshText(text)
+	lower := strings.ToLower(text)
+	if !strings.Contains(lower, strings.ToLower(dshProduct)) &&
+		!strings.Contains(text, "DSH") &&
+		!strings.Contains(lower, "dsh web") &&
+		!strings.Contains(lower, "web gui whose url the runtime context names") {
+		return text
+	}
+	for _, rw := range dshLineRewrites {
+		text = strings.ReplaceAll(text, rw[0], rw[1])
+	}
+	if sanitizeWebGUIRe.MatchString(text) {
+		text = sanitizeWebGUIRe.ReplaceAllString(text, "Web GUI whose URL the runtime context names. The interface, when the user refers")
+	}
+	return text
 }
 
 // sanitizeDshContent 兼容字符串与多模态数组；只动 text part。
@@ -582,8 +596,9 @@ func sanitizeDshTopLevel(obj map[string]any) bool {
 	return changed
 }
 
-// DshLeftoverPaths 返回请求体受检字段（system/developer/assistant/tools 及 user 的 <instructions> 块）中
+// DshLeftoverPaths 返回请求体受检字段（system/developer/tools 及 user 的 <instructions> 块）中
 // 仍含原始品牌名或未脱敏独立 DSH 缩写的字段路径（只记路径，不记内容）。
+// assistant 与 tool 消息允许保留正常的 "DeepSeek Harness" / "DSH" 表述。
 func DshLeftoverPaths(obj map[string]any) []string {
 	var out []string
 	var walk func(v any, path string, inUser bool)
@@ -607,7 +622,7 @@ func DshLeftoverPaths(obj map[string]any) []string {
 			}
 		case map[string]any:
 			role, _ := x["role"].(string)
-			if role == "tool" {
+			if role == "tool" || role == "assistant" {
 				return
 			}
 			nextUser := inUser || role == "user"
